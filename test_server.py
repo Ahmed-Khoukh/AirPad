@@ -1,4 +1,6 @@
 import asyncio
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -101,10 +103,67 @@ class ServerUnitTests(unittest.TestCase):
             self.assertEqual(ws_locked.sent, ["auth:err"])
             self.assertEqual(ws_locked.closed[0][0], 4003)
 
-            # Different IP with valid PIN succeeds and handles ping
-            ws_ok = _FakeWebSocket(["auth:123456", "p:42"], remote_ip="10.0.0.99")
-            await server.handle_client(ws_ok)
-            self.assertEqual(ws_ok.sent, ["auth:ok", "p:42"])
+            # Different IP with valid PIN succeeds, issues a token, and handles ping
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with patch.object(
+                    server, "TRUSTED_TOKENS_PATH", os.path.join(tmpdir, "trusted.json")
+                ):
+                    ws_ok = _FakeWebSocket(["auth:123456", "p:42"], remote_ip="10.0.0.99")
+                    await server.handle_client(ws_ok)
+                    self.assertTrue(ws_ok.sent[0].startswith("auth:ok:"))
+                    self.assertEqual(ws_ok.sent[1], "p:42")
+
+        asyncio.run(run())
+
+    def test_create_tray_icon_image(self):
+        img = server._create_tray_icon_image()
+        self.assertEqual(img.size, (64, 64))
+        self.assertEqual(img.mode, "RGBA")
+
+    def test_trusted_token_issuance_and_reconnect(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                token_file = os.path.join(tmpdir, "trusted.json")
+                with patch.object(server, "TRUSTED_TOKENS_PATH", token_file):
+                    ws_pin = _FakeWebSocket(["auth:123456"], remote_ip="10.0.0.10")
+                    await server.handle_client(ws_pin)
+                    self.assertEqual(len(ws_pin.sent), 1)
+                    self.assertTrue(ws_pin.sent[0].startswith("auth:ok:"))
+                    issued_token = ws_pin.sent[0][8:]
+
+                    ws_tok = _FakeWebSocket([f"auth:tok:{issued_token}", "p:7"], remote_ip="10.0.0.10")
+                    await server.handle_client(ws_tok)
+                    self.assertEqual(ws_tok.sent, ["auth:ok", "p:7"])
+
+                    ws_bad = _FakeWebSocket(["auth:tok:wrongtoken"], remote_ip="10.0.0.10")
+                    await server.handle_client(ws_bad)
+                    self.assertEqual(ws_bad.sent, ["auth:err"])
+                    self.assertEqual(ws_bad.closed[0][0], 4001)
+
+        asyncio.run(run())
+
+    def test_middle_click_gestures_and_modified_shortcuts(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            ws = _FakeWebSocket([])
+            state = {"dragging": False, "rem_x": 0.0, "rem_y": 0.0}
+            with (
+                patch.object(server.pyautogui, "click") as mock_click,
+                patch.object(server.pyautogui, "hotkey") as mock_hotkey,
+            ):
+                await server._process_command("c:m", ws, loop, state)
+                mock_click.assert_called_once_with(button="middle")
+
+                await server._process_command("g:task_view", ws, loop, state)
+                mock_hotkey.assert_called_with(*server.GESTURE_HOTKEYS["task_view"])
+
+                mock_hotkey.reset_mock()
+                await server._process_command("k:m:ctrl+alt:C", ws, loop, state)
+                mock_hotkey.assert_called_once_with("ctrl", "alt", "c")
+
+                mock_hotkey.reset_mock()
+                await server._process_command("k:m:badmod:c", ws, loop, state)
+                mock_hotkey.assert_not_called()
 
         asyncio.run(run())
 

@@ -12,9 +12,14 @@ A low-latency mobile touchpad, keyboard, and media remote for your desktop over 
    ```bash
    python server.py
    ```
-   A 6-digit pairing PIN is generated on startup and printed in the terminal.
+   A 6-digit pairing PIN is generated on startup and shown in the terminal and system tray notification (right-click the tray icon to view or copy the PIN and IP).
    - To specify a custom PIN: `python server.py --pin 123456` (or set `AIRPAD_PIN`)
+   - To run without the system tray icon: `python server.py --no-tray`
    - To disable PIN authentication on trusted private networks: `python server.py --no-auth`
+   - To package as a windowless Windows `.exe`:
+     ```bash
+     pyinstaller --onefile --noconsole --name AirPadServer server.py
+     ```
 
 ## Mobile App Setup
 

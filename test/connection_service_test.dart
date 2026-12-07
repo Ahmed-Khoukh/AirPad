@@ -5,6 +5,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class _RealHttpOverrides extends HttpOverrides {}
 
+class _RecordingRawConnectionService extends ConnectionService {
+  _RecordingRawConnectionService() : super.forTesting();
+
+  final List<String> rawPackets = [];
+
+  @override
+  void sendRaw(String data) => rawPackets.add(data);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -95,6 +104,50 @@ void main() {
           service.dispose();
         }
       }, _RealHttpOverrides());
+    });
+  });
+
+  group('Pointer acceleration and coalesced batching', () {
+    test('applyPointerAcceleration scales slow moves down and fast flicks up',
+        () {
+      final linear = ConnectionService.applyPointerAcceleration(
+        2.0,
+        0.0,
+        sensitivity: 1.0,
+        enabled: false,
+      );
+      expect(linear.dx, 2.0);
+
+      final slow = ConnectionService.applyPointerAcceleration(
+        1.0,
+        0.0,
+        sensitivity: 1.0,
+        enabled: true,
+      );
+      expect(slow.dx, lessThan(1.0));
+
+      final fast = ConnectionService.applyPointerAcceleration(
+        30.0,
+        0.0,
+        sensitivity: 1.0,
+        enabled: true,
+      );
+      expect(fast.dx, greaterThan(30.0));
+    });
+
+    test('sendMove coalesces consecutive deltas within ~8ms into one packet',
+        () async {
+      final service = _RecordingRawConnectionService();
+      await service.setAccelerationEnabled(false);
+
+      service.sendMove(1.5, 2.0);
+      service.sendMove(2.5, -1.0);
+      expect(service.rawPackets, isEmpty);
+
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(service.rawPackets, ['m:4.00:1.00']);
+
+      service.dispose();
     });
   });
 }

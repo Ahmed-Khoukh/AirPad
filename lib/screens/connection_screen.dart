@@ -50,6 +50,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
     String name, {
     String? pin,
     String? certSha1,
+    DiscoveredServer? fallbackServer,
   }) async {
     if (_isConnecting) return;
 
@@ -82,6 +83,8 @@ class _ConnectionScreenState extends State<ConnectionScreen>
       Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => const TouchpadScreen()),
       );
+    } else if (result.authFailed && fallbackServer != null) {
+      _promptForPin(fallbackServer);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -107,18 +110,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
     }
   }
 
-  void _onServerTapped(DiscoveredServer server) {
-    if (_isConnecting) return;
-    if (!server.requiresPin) {
-      _handleConnect(
-        server.ip,
-        server.port,
-        server.name,
-        certSha1: server.certSha1,
-      );
-      return;
-    }
-
+  void _promptForPin(DiscoveredServer server) {
     showPinPromptDialog(
       context,
       server: server,
@@ -131,6 +123,25 @@ class _ConnectionScreenState extends State<ConnectionScreen>
         certSha1: server.certSha1,
       ),
     );
+  }
+
+  void _onServerTapped(DiscoveredServer server) {
+    if (_isConnecting) return;
+    final hostKey = _connectionService.hostKeyFor(server.ip, server.certSha1);
+    final canAutoTrust =
+        !server.requiresPin || _connectionService.hasSavedToken(hostKey);
+    if (canAutoTrust) {
+      _handleConnect(
+        server.ip,
+        server.port,
+        server.name,
+        certSha1: server.certSha1,
+        fallbackServer: server.requiresPin ? server : null,
+      );
+      return;
+    }
+
+    _promptForPin(server);
   }
 
   Widget _buildHeader(bool isLandscape) {
@@ -326,10 +337,17 @@ class _ConnectionScreenState extends State<ConnectionScreen>
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (server.requiresPin)
-                        const Padding(
-                          padding: EdgeInsets.only(right: 8.0),
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8.0),
                           child: Icon(
-                            Icons.lock_outline,
+                            _connectionService.hasSavedToken(
+                              _connectionService.hostKeyFor(
+                                server.ip,
+                                server.certSha1,
+                              ),
+                            )
+                                ? Icons.verified_user
+                                : Icons.lock_outline,
                             size: 14,
                             color: Colors.cyan,
                           ),

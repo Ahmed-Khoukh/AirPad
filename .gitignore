@@ -46,5 +46,7 @@ app.*.map.json
 
 # AirPad runtime TLS keys and brainstorm notes
 .airpad_*.pem
+.airpad_trusted.json
+AirPadServer.exe
 IDEAS.md
 __pycache__/

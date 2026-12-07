@@ -18,6 +18,10 @@ class _TouchpadCanvasState extends State<TouchpadCanvas> {
   int _maxPointersThisGesture = 0;
   bool _hasMovedThisGesture = false;
   int? _primaryScrollPointer;
+  int? _threeFingerPointer;
+  double _threeFingerDx = 0.0;
+  double _threeFingerDy = 0.0;
+  bool _threeFingerTriggered = false;
 
   Timer? _dragTimer;
   Offset? _dragStartPoint;
@@ -51,6 +55,13 @@ class _TouchpadCanvasState extends State<TouchpadCanvas> {
       _primaryScrollPointer = null;
     }
 
+    if (_pointers < 3) {
+      _threeFingerPointer = null;
+      _threeFingerDx = 0.0;
+      _threeFingerDy = 0.0;
+      _threeFingerTriggered = false;
+    }
+
     if (_pointers < 2) {
       _scrollDirection = 'none';
       _scrollAccumulatedDx = 0.0;
@@ -71,6 +82,9 @@ class _TouchpadCanvasState extends State<TouchpadCanvas> {
         } else if (_maxPointersThisGesture == 2) {
           widget.connectionService.sendClick(left: false);
           if (haptics) HapticFeedback.mediumImpact();
+        } else if (_maxPointersThisGesture == 3) {
+          widget.connectionService.sendMiddleClick();
+          if (haptics) HapticFeedback.mediumImpact();
         }
       }
       _maxPointersThisGesture = 0;
@@ -89,6 +103,14 @@ class _TouchpadCanvasState extends State<TouchpadCanvas> {
 
         if (_pointers > _maxPointersThisGesture) {
           _maxPointersThisGesture = _pointers;
+        }
+
+        if (_pointers == 3) {
+          _threeFingerPointer ??= event.pointer;
+          _threeFingerDx = 0.0;
+          _threeFingerDy = 0.0;
+          _threeFingerTriggered = false;
+          _dragTimer?.cancel();
         }
 
         if (_pointers == 2) {
@@ -171,6 +193,29 @@ class _TouchpadCanvasState extends State<TouchpadCanvas> {
             widget.connectionService.sendScroll(scaledDx, 0.0);
           } else if (_scrollDirection == 'vertical') {
             widget.connectionService.sendScroll(0.0, scaledDy);
+          }
+        } else if (_pointers == 3) {
+          _threeFingerPointer ??= event.pointer;
+          if (event.pointer != _threeFingerPointer || _threeFingerTriggered) {
+            return;
+          }
+          _threeFingerDx += dx;
+          _threeFingerDy += dy;
+          if (_threeFingerDx.abs() > 45.0 || _threeFingerDy.abs() > 45.0) {
+            _threeFingerTriggered = true;
+            _hasMovedThisGesture = true;
+            if (_threeFingerDx.abs() > _threeFingerDy.abs()) {
+              widget.connectionService.sendGesture(
+                _threeFingerDx > 0 ? 'switch_next' : 'switch_prev',
+              );
+            } else {
+              widget.connectionService.sendGesture(
+                _threeFingerDy < 0 ? 'task_view' : 'show_desktop',
+              );
+            }
+            if (widget.connectionService.hapticsEnabled) {
+              HapticFeedback.mediumImpact();
+            }
           }
         }
       },

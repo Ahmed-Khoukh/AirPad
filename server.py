@@ -9,6 +9,7 @@ import secrets
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +29,16 @@ except ImportError:
     print("    pip install -r requirements.txt\n")
     sys.exit(1)
 
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+    HAS_TRAY = True
+except ImportError:
+    pystray = None
+    Image = None
+    ImageDraw = None
+    HAS_TRAY = False
+
 # Disable pyautogui default pause to ensure real-time responsiveness
 pyautogui.PAUSE = 0.0
 # Disable failsafe (touchpads naturally hit corners, so we must prevent PyAutoGUI from crashing the connection on (0,0))
@@ -41,6 +52,7 @@ AUTH_TIMEOUT_SECONDS = 5.0
 AUTH_MAX_FAILURES = 5
 AUTH_LOCKOUT_SECONDS = 60.0
 MAX_TEXT_PAYLOAD = 1024
+TRUSTED_TOKENS_PATH = ".airpad_trusted.json"
 
 ALLOWED_SPECIAL_KEYS = frozenset({
     "backspace",
@@ -56,6 +68,24 @@ ALLOWED_SPECIAL_KEYS = frozenset({
     "home",
     "end",
 })
+
+ALLOWED_MODIFIERS = frozenset({"ctrl", "alt", "shift", "win"})
+
+GESTURE_HOTKEYS = (
+    {
+        "task_view": ("ctrl", "up"),
+        "show_desktop": ("command", "f3"),
+        "switch_next": ("command", "tab"),
+        "switch_prev": ("command", "shift", "tab"),
+    }
+    if sys.platform == "darwin"
+    else {
+        "task_view": ("win", "tab"),
+        "show_desktop": ("win", "d"),
+        "switch_next": ("alt", "tab"),
+        "switch_prev": ("alt", "shift", "tab"),
+    }
+)
 
 # Single-worker executor keeps OS input calls off the asyncio loop while preserving FIFO order
 INPUT_EXECUTOR = ThreadPoolExecutor(max_workers=1)
@@ -100,6 +130,31 @@ def _record_auth_failure(client_ip: str, now: float | None = None) -> None:
 
 def _clear_auth_failures(client_ip: str) -> None:
     _failed_auth.pop(client_ip, None)
+
+
+def _load_trusted_tokens(path: str = TRUSTED_TOKENS_PATH) -> list[str]:
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [t for t in data if isinstance(t, str) and t]
+    except Exception:
+        pass
+    return []
+
+
+def _save_trusted_token(token: str, path: str = TRUSTED_TOKENS_PATH) -> None:
+    tokens = _load_trusted_tokens(path)
+    if token not in tokens:
+        tokens.append(token)
+        tokens = tokens[-32:]
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(tokens, f)
+        except Exception as e:
+            print(f"[!] Failed to save trusted token: {e}")
 
 
 def ensure_tls_context(
@@ -344,15 +399,13 @@ async def _process_command(
         except ValueError:
             pass
 
-    # 2. Clicks: c:l or c:r
+    # 2. Clicks: c:l, c:r, or c:m
     elif cmd_type == "c" and len(parts) >= 2:
-        if parts[1] == "l":
+        btn_map = {"l": "left", "r": "right", "m": "middle"}
+        btn = btn_map.get(parts[1])
+        if btn is not None:
             await loop.run_in_executor(
-                INPUT_EXECUTOR, lambda: pyautogui.click(button="left")
-            )
-        elif parts[1] == "r":
-            await loop.run_in_executor(
-                INPUT_EXECUTOR, lambda: pyautogui.click(button="right")
+                INPUT_EXECUTOR, lambda b=btn: pyautogui.click(button=b)
             )
 
     # 3. Scroll: s:dx:dy
@@ -390,7 +443,7 @@ async def _process_command(
         if key_name is not None:
             await loop.run_in_executor(INPUT_EXECUTOR, pyautogui.press, key_name)
 
-    # 6. Keyboard: k:t:TEXT (text input) or k:k:KEY (special key)
+    # 6. Keyboard: k:t:TEXT, k:k:KEY, or k:m:MOD:KEY
     elif cmd_type == "k" and len(parts) >= 3:
         sub_type = parts[1]
         payload = parts[2]
@@ -399,8 +452,27 @@ async def _process_command(
             await loop.run_in_executor(INPUT_EXECUTOR, _type_text_impl, capped)
         elif sub_type == "k" and payload in ALLOWED_SPECIAL_KEYS:
             await loop.run_in_executor(INPUT_EXECUTOR, pyautogui.press, payload)
+        elif sub_type == "m" and ":" in payload:
+            mod_str, key = payload.split(":", 1)
+            mods = [m for m in mod_str.split("+") if m]
+            valid_mods = bool(mods) and all(m in ALLOWED_MODIFIERS for m in mods)
+            valid_key = key in ALLOWED_SPECIAL_KEYS or (len(key) == 1 and key.isalnum())
+            if valid_mods and valid_key:
+                normalized_key = key.lower() if len(key) == 1 else key
+                combo = (*mods, normalized_key)
+                await loop.run_in_executor(
+                    INPUT_EXECUTOR, lambda c=combo: pyautogui.hotkey(*c)
+                )
 
-    # 7. Ping/Latency test: p:TIMESTAMP (handled directly on event loop for minimal jitter)
+    # 7. Desktop gestures: g:ACTION
+    elif cmd_type == "g" and len(parts) >= 2:
+        hotkey = GESTURE_HOTKEYS.get(parts[1])
+        if hotkey is not None:
+            await loop.run_in_executor(
+                INPUT_EXECUTOR, lambda c=hotkey: pyautogui.hotkey(*c)
+            )
+
+    # 8. Ping/Latency test: p:TIMESTAMP (handled directly on event loop for minimal jitter)
     elif cmd_type == "p" and len(parts) >= 2:
         await websocket.send(f"p:{parts[1]}")
 
@@ -449,16 +521,34 @@ async def handle_client(websocket) -> None:
                 await websocket.send("auth:err")
                 await websocket.close(code=4001, reason="Authentication required")
                 return
-            provided_pin = first_message[5:]
-            if not hmac.compare_digest(provided_pin, SERVER_PIN):
-                _record_auth_failure(client_ip)
-                print(f"[!] Invalid PIN from {client_ip}")
-                await websocket.send("auth:err")
-                await websocket.close(code=4001, reason="Invalid PIN")
-                return
-            _clear_auth_failures(client_ip)
-            await websocket.send("auth:ok")
-            print(f"[+] Client authenticated from {client_ip}")
+            if first_message.startswith("auth:tok:"):
+                provided_token = first_message[9:]
+                trusted = _load_trusted_tokens()
+                matched = bool(provided_token) and any(
+                    hmac.compare_digest(provided_token, t) for t in trusted
+                )
+                if not matched:
+                    _record_auth_failure(client_ip)
+                    print(f"[!] Invalid trusted token from {client_ip}")
+                    await websocket.send("auth:err")
+                    await websocket.close(code=4001, reason="Invalid trusted token")
+                    return
+                _clear_auth_failures(client_ip)
+                await websocket.send("auth:ok")
+                print(f"[+] Trusted client authenticated from {client_ip}")
+            else:
+                provided_pin = first_message[5:]
+                if not hmac.compare_digest(provided_pin, SERVER_PIN):
+                    _record_auth_failure(client_ip)
+                    print(f"[!] Invalid PIN from {client_ip}")
+                    await websocket.send("auth:err")
+                    await websocket.close(code=4001, reason="Invalid PIN")
+                    return
+                _clear_auth_failures(client_ip)
+                token = secrets.token_hex(24)
+                _save_trusted_token(token)
+                await websocket.send(f"auth:ok:{token}")
+                print(f"[+] Client authenticated from {client_ip}")
         else:
             if isinstance(first_message, str) and first_message.startswith("auth:"):
                 await websocket.send("auth:ok")
@@ -482,7 +572,11 @@ async def handle_client(websocket) -> None:
                 pass
 
 
-async def main(use_tls: bool = True) -> None:
+async def main(
+    use_tls: bool = True,
+    stop_event: asyncio.Event | None = None,
+    on_ready=None,
+) -> None:
     global CERT_SHA1
     ssl_context = None
     if use_tls:
@@ -515,7 +609,127 @@ async def main(use_tls: bool = True) -> None:
         ssl=ssl_context,
         max_size=16_384,
     ):
-        await asyncio.Future()  # run forever
+        if on_ready is not None:
+            on_ready(local_ip, asyncio.get_running_loop())
+        if stop_event is not None:
+            await stop_event.wait()
+        else:
+            await asyncio.Future()  # run forever
+
+
+def _copy_to_clipboard(text: str) -> None:
+    """Copy short status text (PIN or IP) to the OS clipboard without flashing a window."""
+    if not text:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["clip"],
+                input=text.encode("utf-8"),
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        elif sys.platform == "darwin":
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)
+        else:
+            res = subprocess.run(
+                ["xclip", "-selection", "clipboard"],
+                input=text.encode("utf-8"),
+                check=False,
+            )
+            if res.returncode != 0:
+                subprocess.run(
+                    ["xsel", "--clipboard", "--input"],
+                    input=text.encode("utf-8"),
+                    check=False,
+                )
+    except Exception as e:
+        print(f"[!] Clipboard copy failed: {e}")
+
+
+def _create_tray_icon_image():
+    """Generate a 64x64 AirPad tray icon in memory (no external asset files needed)."""
+    if Image is None or ImageDraw is None:
+        raise RuntimeError("Pillow is required for tray icon rendering")
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([4, 4, 60, 60], radius=14, fill=(2, 6, 23, 255), outline=(6, 182, 212, 255), width=3)
+    draw.ellipse([24, 24, 40, 40], fill=(6, 182, 212, 255))
+    return img
+
+
+def run_with_tray(use_tls: bool) -> None:
+    """Run the WebSocket server in a background thread with a system tray icon on the main thread."""
+    ready_event = threading.Event()
+    server_state: dict[str, object] = {
+        "loop": None,
+        "stop_event": None,
+        "ip": get_local_ip(),
+    }
+
+    async def _server_entry() -> None:
+        stop_event = asyncio.Event()
+        server_state["stop_event"] = stop_event
+
+        def _on_ready(ip: str, loop: asyncio.AbstractEventLoop) -> None:
+            server_state["ip"] = ip
+            server_state["loop"] = loop
+            ready_event.set()
+
+        await main(use_tls=use_tls, stop_event=stop_event, on_ready=_on_ready)
+
+    def _server_thread() -> None:
+        try:
+            asyncio.run(_server_entry())
+        finally:
+            ready_event.set()
+
+    thread = threading.Thread(target=_server_thread, daemon=True)
+    thread.start()
+    ready_event.wait(timeout=3.0)
+
+    pin_label = SERVER_PIN if SERVER_PIN else "Disabled"
+    ip_port = f"{server_state['ip']}:{WEBSOCKET_PORT}"
+
+    def _notify_pin(icon) -> None:
+        try:
+            icon.notify(f"IP: {ip_port}\nPIN: {pin_label}", "AirPad Server Running")
+        except Exception:
+            pass
+
+    def _on_quit(icon, item) -> None:
+        loop = server_state["loop"]
+        stop_event = server_state["stop_event"]
+        if isinstance(loop, asyncio.AbstractEventLoop) and isinstance(stop_event, asyncio.Event):
+            loop.call_soon_threadsafe(stop_event.set)
+        icon.stop()
+
+    menu = pystray.Menu(
+        pystray.MenuItem(
+            f"PIN: {pin_label} (Copy)" if SERVER_PIN else "PIN: Disabled",
+            lambda icon, item: _copy_to_clipboard(SERVER_PIN),
+            enabled=bool(SERVER_PIN),
+        ),
+        pystray.MenuItem(
+            f"IP: {ip_port} (Copy)",
+            lambda icon, item: _copy_to_clipboard(ip_port),
+        ),
+        pystray.MenuItem("Show PIN Notification", lambda icon, item: _notify_pin(icon)),
+        pystray.MenuItem("Quit", _on_quit),
+    )
+
+    icon = pystray.Icon(
+        "AirPad",
+        _create_tray_icon_image(),
+        title=f"AirPad ({ip_port}) - PIN: {pin_label}",
+        menu=menu,
+    )
+
+    def _setup(tray_icon) -> None:
+        tray_icon.visible = True
+        _notify_pin(tray_icon)
+
+    icon.run(setup=_setup)
 
 
 if __name__ == "__main__":
@@ -535,11 +749,19 @@ if __name__ == "__main__":
         action="store_true",
         help="Disable wss:// TLS encryption (for local debugging only)",
     )
+    parser.add_argument(
+        "--no-tray",
+        action="store_true",
+        help="Run in console mode without a system tray icon",
+    )
     args = parser.parse_args()
     SERVER_PIN = resolve_server_pin(args.pin, args.no_auth)
 
     try:
-        asyncio.run(main(use_tls=not args.no_tls))
+        if HAS_TRAY and not args.no_tray:
+            run_with_tray(use_tls=not args.no_tls)
+        else:
+            asyncio.run(main(use_tls=not args.no_tls))
     except KeyboardInterrupt:
         print("\n[-] Server stopped manually.")
     finally:

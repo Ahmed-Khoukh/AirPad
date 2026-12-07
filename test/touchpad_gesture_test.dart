@@ -10,6 +10,8 @@ class _RecordingConnectionService extends ConnectionService {
   final List<bool> clicks = [];
   final List<Offset> scrolls = [];
   final List<bool> drags = [];
+  final List<String> gestures = [];
+  int middleClicks = 0;
 
   @override
   bool get hapticsEnabled => false;
@@ -21,10 +23,16 @@ class _RecordingConnectionService extends ConnectionService {
   void sendClick({required bool left}) => clicks.add(left);
 
   @override
+  void sendMiddleClick() => middleClicks++;
+
+  @override
   void sendScroll(double dx, double dy) => scrolls.add(Offset(dx, dy));
 
   @override
   void sendDrag({required bool start}) => drags.add(start);
+
+  @override
+  void sendGesture(String gesture) => gestures.add(gesture);
 }
 
 void main() {
@@ -94,6 +102,45 @@ void main() {
 
     expect(service.drags, [true, false]);
     expect(service.clicks, isEmpty);
+    service.dispose();
+  });
+
+  testWidgets('three-finger tap sends middle click', (tester) async {
+    final service = _RecordingConnectionService();
+    await tester.pumpWidget(wrapCanvas(service));
+
+    final g1 = await tester.startGesture(const Offset(160, 200), pointer: 1);
+    final g2 = await tester.startGesture(const Offset(200, 200), pointer: 2);
+    final g3 = await tester.startGesture(const Offset(240, 200), pointer: 3);
+    await g1.up();
+    await g2.up();
+    await g3.up();
+    await tester.pump();
+
+    expect(service.middleClicks, 1);
+    expect(service.clicks, isEmpty);
+    expect(service.gestures, isEmpty);
+    service.dispose();
+  });
+
+  testWidgets('three-finger swipe up sends task_view gesture', (tester) async {
+    final service = _RecordingConnectionService();
+    await tester.pumpWidget(wrapCanvas(service));
+
+    final g1 = await tester.startGesture(const Offset(160, 220), pointer: 1);
+    final g2 = await tester.startGesture(const Offset(200, 220), pointer: 2);
+    final g3 = await tester.startGesture(const Offset(240, 220), pointer: 3);
+
+    await g1.moveBy(const Offset(0, -60));
+    await g2.moveBy(const Offset(0, -60));
+    await g3.moveBy(const Offset(0, -60));
+    await g1.up();
+    await g2.up();
+    await g3.up();
+    await tester.pump();
+
+    expect(service.gestures, ['task_view']);
+    expect(service.middleClicks, 0);
     service.dispose();
   });
 }

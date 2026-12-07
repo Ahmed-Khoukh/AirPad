@@ -399,6 +399,22 @@ void showSettingsDrawer(
                     contentPadding: EdgeInsets.zero,
                     onChanged: connectionService.setNaturalScroll,
                   ),
+                  const Divider(color: Colors.white12, height: 24),
+                  SwitchListTile(
+                    title: const Text(
+                      'Pointer Acceleration',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                    subtitle: const Text(
+                      'Slow moves stay precise, fast flicks cross screens',
+                      style: TextStyle(color: Colors.white38, fontSize: 12),
+                    ),
+                    value: connectionService.accelerationEnabled,
+                    activeThumbColor: Colors.cyan,
+                    activeTrackColor: Colors.cyan.withValues(alpha: 0.3),
+                    contentPadding: EdgeInsets.zero,
+                    onChanged: connectionService.setAccelerationEnabled,
+                  ),
                   const SizedBox(height: 20),
                 ],
               ),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -74,6 +75,11 @@ class ConnectionService extends ChangeNotifier {
   int _ping = 0;
   int get ping => _ping;
 
+  // Coalesced ~8ms mouse move batching
+  double _pendingMoveDx = 0.0;
+  double _pendingMoveDy = 0.0;
+  Timer? _moveFlushTimer;
+
   // Settings
   double _sensitivity = 1.0;
   double get sensitivity => _sensitivity;
@@ -87,6 +93,31 @@ class ConnectionService extends ChangeNotifier {
   bool _naturalScroll = true;
   bool get naturalScroll => _naturalScroll;
 
+  bool _accelerationEnabled = true;
+  bool get accelerationEnabled => _accelerationEnabled;
+
+  // shortcut: trusted host tokens stored in SharedPreferences rather than Keychain/Keystore, upgrade to flutter_secure_storage if needed
+  Map<String, String> _trustedTokens = {};
+
+  static ({double dx, double dy}) applyPointerAcceleration(
+    double dx,
+    double dy, {
+    required double sensitivity,
+    required bool enabled,
+  }) {
+    if (!enabled) {
+      return (dx: dx * sensitivity, dy: dy * sensitivity);
+    }
+    final mag = math.sqrt(dx * dx + dy * dy);
+    final gain = 0.65 + (mag / 18.0).clamp(0.0, 2.15);
+    return (dx: dx * sensitivity * gain, dy: dy * sensitivity * gain);
+  }
+
+  String hostKeyFor(String ip, String? certSha1) =>
+      (certSha1 != null && certSha1.isNotEmpty) ? certSha1 : ip;
+
+  bool hasSavedToken(String hostKey) => _trustedTokens.containsKey(hostKey);
+
   Future<SharedPreferences> _getPrefs() async {
     return _prefs ??= await SharedPreferences.getInstance();
   }
@@ -98,6 +129,8 @@ class ConnectionService extends ChangeNotifier {
         await prefs.setDouble(key, d);
       case final bool b:
         await prefs.setBool(key, b);
+      case final String s:
+        await prefs.setString(key, s);
     }
   }
 
@@ -107,6 +140,18 @@ class ConnectionService extends ChangeNotifier {
     _scrollSpeed = prefs.getDouble('scrollSpeed') ?? 1.0;
     _hapticsEnabled = prefs.getBool('hapticsEnabled') ?? true;
     _naturalScroll = prefs.getBool('naturalScroll') ?? true;
+    _accelerationEnabled = prefs.getBool('accelerationEnabled') ?? true;
+
+    final rawTokens = prefs.getString('trustedTokens');
+    if (rawTokens != null && rawTokens.isNotEmpty) {
+      try {
+        final decoded = json.decode(rawTokens) as Map<String, dynamic>;
+        _trustedTokens =
+            decoded.map((k, v) => MapEntry(k, v.toString()));
+      } catch (_) {
+        _trustedTokens = {};
+      }
+    }
     notifyListeners();
   }
 
@@ -132,6 +177,12 @@ class ConnectionService extends ChangeNotifier {
     _naturalScroll = val;
     notifyListeners();
     await _savePref('naturalScroll', val);
+  }
+
+  Future<void> setAccelerationEnabled(bool val) async {
+    _accelerationEnabled = val;
+    notifyListeners();
+    await _savePref('accelerationEnabled', val);
   }
 
   /// Start listening for UDP broadcasts from servers on the local network.
@@ -209,7 +260,6 @@ class ConnectionService extends ChangeNotifier {
       return;
     }
 
-    // Clean up servers that haven't been seen for 6 seconds
     _cleanupTimer?.cancel();
     _cleanupTimer = Timer.periodic(const Duration(seconds: 2), (timer) {
       final now = DateTime.now();
@@ -249,8 +299,8 @@ class ConnectionService extends ChangeNotifier {
       };
   }
 
-  /// Connect to the desktop server via encrypted WebSockets (wss://) and verify pairing PIN.
-  Future<({bool success, String? errorMessage})> connect(
+  /// Connect to the desktop server via encrypted WebSockets (wss://) using PIN or saved trusted token.
+  Future<({bool success, String? errorMessage, bool authFailed})> connect(
     String ip,
     int port, {
     String? serverName,
@@ -259,6 +309,11 @@ class ConnectionService extends ChangeNotifier {
   }) async {
     await disconnect(resumeScanning: false);
     stopScanning();
+
+    final hostKey = hostKeyFor(ip, certSha1);
+    final savedToken =
+        (pin == null || pin.isEmpty) ? _trustedTokens[hostKey] : null;
+    final usedSavedToken = savedToken != null && savedToken.isNotEmpty;
 
     try {
       final client = _buildPinnedHttpClient(certSha1);
@@ -271,13 +326,21 @@ class ConnectionService extends ChangeNotifier {
       ).timeout(const Duration(seconds: 4));
       _webSocket = socket;
 
-      final authCompleter = Completer<bool>();
+      final authCompleter = Completer<({bool ok, String? issuedToken})>();
 
       _wsSubscription = socket.listen(
         (message) {
           if (message is String && message.startsWith('auth:')) {
             if (!authCompleter.isCompleted) {
-              authCompleter.complete(message == 'auth:ok');
+              if (message == 'auth:ok') {
+                authCompleter.complete((ok: true, issuedToken: null));
+              } else if (message.startsWith('auth:ok:')) {
+                authCompleter.complete(
+                  (ok: true, issuedToken: message.substring(8)),
+                );
+              } else {
+                authCompleter.complete((ok: false, issuedToken: null));
+              }
             }
             return;
           }
@@ -292,33 +355,45 @@ class ConnectionService extends ChangeNotifier {
         },
         onDone: () {
           if (!authCompleter.isCompleted) {
-            authCompleter.complete(false);
+            authCompleter.complete((ok: false, issuedToken: null));
           }
           unawaited(disconnect(resumeScanning: true));
         },
         onError: (err) {
           debugPrint('WebSocket error: $err');
           if (!authCompleter.isCompleted) {
-            authCompleter.complete(false);
+            authCompleter.complete((ok: false, issuedToken: null));
           }
           unawaited(disconnect(resumeScanning: true));
         },
         cancelOnError: true,
       );
 
-      socket.add('auth:${pin ?? ''}');
+      socket.add(usedSavedToken ? 'auth:tok:$savedToken' : 'auth:${pin ?? ''}');
 
-      final authenticated = await authCompleter.future.timeout(
+      final authResult = await authCompleter.future.timeout(
         const Duration(seconds: 4),
-        onTimeout: () => false,
+        onTimeout: () => (ok: false, issuedToken: null),
       );
 
-      if (!authenticated) {
+      if (!authResult.ok) {
+        if (usedSavedToken && _trustedTokens.remove(hostKey) != null) {
+          await _savePref('trustedTokens', json.encode(_trustedTokens));
+        }
         await disconnect(resumeScanning: true);
         return (
           success: false,
-          errorMessage: 'Invalid pairing PIN. Check server.py terminal.',
+          errorMessage: usedSavedToken
+              ? 'Saved trust expired. Enter the server PIN.'
+              : 'Invalid pairing PIN. Check server.py terminal.',
+          authFailed: true,
         );
+      }
+
+      final issuedToken = authResult.issuedToken;
+      if (issuedToken != null && issuedToken.isNotEmpty) {
+        _trustedTokens[hostKey] = issuedToken;
+        await _savePref('trustedTokens', json.encode(_trustedTokens));
       }
 
       _isConnected = true;
@@ -334,13 +409,14 @@ class ConnectionService extends ChangeNotifier {
         }
       });
 
-      return (success: true, errorMessage: null);
+      return (success: true, errorMessage: null, authFailed: false);
     } catch (e) {
       debugPrint('Connection failed: $e');
       await disconnect(resumeScanning: true);
       return (
         success: false,
         errorMessage: 'Could not connect. Ensure server is running.',
+        authFailed: false,
       );
     }
   }
@@ -377,6 +453,10 @@ class ConnectionService extends ChangeNotifier {
     _isConnected = false;
     _pingTimer?.cancel();
     _pingTimer = null;
+    _moveFlushTimer?.cancel();
+    _moveFlushTimer = null;
+    _pendingMoveDx = 0.0;
+    _pendingMoveDy = 0.0;
 
     final sub = _wsSubscription;
     _wsSubscription = null;
@@ -411,20 +491,49 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
-  /// Send relative cursor move event: m:dx:dy
+  /// Accumulate relative cursor moves with optional acceleration and flush on an ~8ms cadence.
   void sendMove(double dx, double dy) {
-    final scaledDx = dx * _sensitivity;
-    final scaledDy = dy * _sensitivity;
-    sendRaw('m:${scaledDx.toStringAsFixed(2)}:${scaledDy.toStringAsFixed(2)}');
+    final scaled = applyPointerAcceleration(
+      dx,
+      dy,
+      sensitivity: _sensitivity,
+      enabled: _accelerationEnabled,
+    );
+    _pendingMoveDx += scaled.dx;
+    _pendingMoveDy += scaled.dy;
+    _moveFlushTimer ??= Timer(
+      const Duration(milliseconds: 8),
+      flushPendingMoves,
+    );
+  }
+
+  /// Flush any queued relative cursor movement immediately.
+  void flushPendingMoves() {
+    _moveFlushTimer?.cancel();
+    _moveFlushTimer = null;
+    if (_pendingMoveDx == 0.0 && _pendingMoveDy == 0.0) return;
+    final dx = _pendingMoveDx;
+    final dy = _pendingMoveDy;
+    _pendingMoveDx = 0.0;
+    _pendingMoveDy = 0.0;
+    sendRaw('m:${dx.toStringAsFixed(2)}:${dy.toStringAsFixed(2)}');
   }
 
   /// Send mouse click: c:l (left) or c:r (right)
   void sendClick({required bool left}) {
+    flushPendingMoves();
     sendRaw(left ? 'c:l' : 'c:r');
+  }
+
+  /// Send middle mouse click: c:m
+  void sendMiddleClick() {
+    flushPendingMoves();
+    sendRaw('c:m');
   }
 
   /// Send scroll events: s:dx:dy
   void sendScroll(double dx, double dy) {
+    flushPendingMoves();
     final direction = _naturalScroll ? 1.0 : -1.0;
     final scaledDx = dx * _scrollSpeed;
     final scaledDy = dy * _scrollSpeed;
@@ -434,6 +543,7 @@ class ConnectionService extends ChangeNotifier {
 
   /// Send drag events: d:s (start) or d:e (end)
   void sendDrag({required bool start}) {
+    flushPendingMoves();
     sendRaw(start ? 'd:s' : 'd:e');
   }
 
@@ -442,9 +552,19 @@ class ConnectionService extends ChangeNotifier {
     sendRaw('a:$action');
   }
 
+  /// Send desktop multi-finger gesture: g:ACTION
+  void sendGesture(String gesture) {
+    sendRaw('g:$gesture');
+  }
+
   /// Send keyboard special key: k:k:KEY
   void sendSpecialKey(String keyName) {
     sendRaw('k:k:$keyName');
+  }
+
+  /// Send modified shortcut key: k:m:MOD:KEY
+  void sendModifiedKey(String modifier, String keyName) {
+    sendRaw('k:m:$modifier:$keyName');
   }
 
   /// Send keyboard typed text: k:t:TEXT
@@ -457,6 +577,8 @@ class ConnectionService extends ChangeNotifier {
     stopScanning();
     _pingTimer?.cancel();
     _pingTimer = null;
+    _moveFlushTimer?.cancel();
+    _moveFlushTimer = null;
     _wsSubscription?.cancel();
     _wsSubscription = null;
     _webSocket?.close();

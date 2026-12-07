@@ -21,6 +21,8 @@ class _TouchpadScreenState extends State<TouchpadScreen>
   final TextEditingController _textController = TextEditingController();
   final FocusNode _keyboardFocusNode = FocusNode();
   bool _isKeyboardOpen = false;
+  bool _ctrlActive = false;
+  bool _altActive = false;
   bool _isPopping = false;
   double _lastViewInsetBottom = 0.0;
   String _keyboardInputText = '';
@@ -102,6 +104,103 @@ class _TouchpadScreenState extends State<TouchpadScreen>
     if (_connection.hapticsEnabled) {
       HapticFeedback.lightImpact();
     }
+  }
+
+  void _sendKeyWithModifiers(String key, {required bool isSpecial}) {
+    final mods = <String>[
+      if (_ctrlActive) 'ctrl',
+      if (_altActive) 'alt',
+    ];
+    if (mods.isNotEmpty) {
+      _connection.sendModifiedKey(mods.join('+'), key);
+      setState(() {
+        _ctrlActive = false;
+        _altActive = false;
+      });
+    } else if (isSpecial) {
+      _connection.sendSpecialKey(key);
+    } else {
+      _connection.sendText(key);
+    }
+    if (_connection.hapticsEnabled) {
+      HapticFeedback.lightImpact();
+    }
+  }
+
+  Widget _buildShortcutBar() {
+    const keys = [
+      (label: 'Esc', key: 'escape'),
+      (label: 'Tab', key: 'tab'),
+      (label: '←', key: 'left'),
+      (label: '↑', key: 'up'),
+      (label: '↓', key: 'down'),
+      (label: '→', key: 'right'),
+      (label: 'Del', key: 'delete'),
+    ];
+
+    return Container(
+      height: 40,
+      margin: const EdgeInsets.only(bottom: 8),
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        children: [
+          _buildShortcutChip(
+            label: 'Ctrl',
+            isActive: _ctrlActive,
+            onTap: () => setState(() => _ctrlActive = !_ctrlActive),
+          ),
+          const SizedBox(width: 8),
+          _buildShortcutChip(
+            label: 'Alt',
+            isActive: _altActive,
+            onTap: () => setState(() => _altActive = !_altActive),
+          ),
+          const SizedBox(width: 8),
+          for (final item in keys) ...[
+            _buildShortcutChip(
+              label: item.label,
+              onTap: () => _sendKeyWithModifiers(item.key, isSpecial: true),
+            ),
+            const SizedBox(width: 8),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildShortcutChip({
+    required String label,
+    bool isActive = false,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: isActive
+              ? Colors.cyan
+              : Colors.white.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: isActive
+                ? Colors.cyan
+                : Colors.white.withValues(alpha: 0.1),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: isActive ? Colors.black : Colors.white70,
+            fontSize: 12,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ),
+    );
   }
 
   void _sendMediaAction(String action, {bool heavy = false}) {
@@ -198,6 +297,23 @@ class _TouchpadScreenState extends State<TouchpadScreen>
                   onChanged: (text) {
                     final diff =
                         KeyboardBufferDiff.compute(_keyboardInputText, text);
+                    if (_ctrlActive || _altActive) {
+                      if (diff.specialKey != null) {
+                        _sendKeyWithModifiers(diff.specialKey!, isSpecial: true);
+                      } else if (diff.textToSend != null &&
+                          diff.textToSend!.isNotEmpty) {
+                        final ch = diff.textToSend!
+                            .substring(diff.textToSend!.length - 1);
+                        _sendKeyWithModifiers(ch, isSpecial: false);
+                      }
+                      _keyboardInputText = KeyboardBufferDiff.sentinel;
+                      _textController.value = const TextEditingValue(
+                        text: KeyboardBufferDiff.sentinel,
+                        selection: TextSelection.collapsed(offset: 1),
+                      );
+                      return;
+                    }
+
                     for (int i = 0; i < diff.backspaces; i++) {
                       _connection.sendSpecialKey('backspace');
                     }
@@ -219,7 +335,7 @@ class _TouchpadScreenState extends State<TouchpadScreen>
                     }
                   },
                   onSubmitted: (_) {
-                    _connection.sendSpecialKey('enter');
+                    _sendKeyWithModifiers('enter', isSpecial: true);
                     _keyboardInputText = KeyboardBufferDiff.sentinel;
                     _textController.value = const TextEditingValue(
                       text: KeyboardBufferDiff.sentinel,
@@ -278,6 +394,7 @@ class _TouchpadScreenState extends State<TouchpadScreen>
                   ],
                 ),
                 const SizedBox(height: 2),
+                if (_isKeyboardOpen) _buildShortcutBar(),
                 Expanded(child: TouchpadCanvas(connectionService: _connection)),
               ],
             ),
@@ -372,6 +489,7 @@ class _TouchpadScreenState extends State<TouchpadScreen>
             child: TouchpadCanvas(connectionService: _connection),
           ),
         ),
+        if (_isKeyboardOpen) _buildShortcutBar(),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
           decoration: BoxDecoration(
