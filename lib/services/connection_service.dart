@@ -5,15 +5,17 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class DiscoveredServer {
-  final String name;
+  String name;
   final String ip;
-  final int port;
+  int port;
+  bool requiresPin;
   DateTime lastSeen;
 
   DiscoveredServer({
     required this.name,
     required this.ip,
     required this.port,
+    this.requiresPin = true,
     required this.lastSeen,
   });
 
@@ -33,12 +35,23 @@ class ConnectionService extends ChangeNotifier {
   factory ConnectionService() => _instance;
   ConnectionService._internal();
 
+  @visibleForTesting
+  ConnectionService.forTesting();
+
+  @visibleForTesting
+  void setPingForTesting(int ping) {
+    _ping = ping;
+    notifyListeners();
+  }
+
+  SharedPreferences? _prefs;
   RawDatagramSocket? _udpSocket;
   WebSocket? _webSocket;
   StreamSubscription? _wsSubscription;
-  
+
   final List<DiscoveredServer> _discoveredServers = [];
-  List<DiscoveredServer> get discoveredServers => List.unmodifiable(_discoveredServers);
+  List<DiscoveredServer> get discoveredServers =>
+      List.unmodifiable(_discoveredServers);
 
   bool _isScanning = false;
   bool get isScanning => _isScanning;
@@ -70,8 +83,12 @@ class ConnectionService extends ChangeNotifier {
   bool _naturalScroll = true;
   bool get naturalScroll => _naturalScroll;
 
+  Future<SharedPreferences> _getPrefs() async {
+    return _prefs ??= await SharedPreferences.getInstance();
+  }
+
   Future<void> initSettings() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     _sensitivity = prefs.getDouble('sensitivity') ?? 1.0;
     _scrollSpeed = prefs.getDouble('scrollSpeed') ?? 1.0;
     _hapticsEnabled = prefs.getBool('hapticsEnabled') ?? true;
@@ -79,36 +96,40 @@ class ConnectionService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setSensitivity(double val) async {
+  Future<void> setSensitivity(double val, {bool persist = true}) async {
     _sensitivity = val;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble('sensitivity', val);
     notifyListeners();
+    if (persist) {
+      final prefs = await _getPrefs();
+      await prefs.setDouble('sensitivity', val);
+    }
   }
 
   Future<void> setHapticsEnabled(bool val) async {
     _hapticsEnabled = val;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('hapticsEnabled', val);
     notifyListeners();
+    final prefs = await _getPrefs();
+    await prefs.setBool('hapticsEnabled', val);
   }
 
   Future<void> setNaturalScroll(bool val) async {
     _naturalScroll = val;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('naturalScroll', val);
     notifyListeners();
+    final prefs = await _getPrefs();
+    await prefs.setBool('naturalScroll', val);
   }
 
-  Future<void> setScrollSpeed(double val) async {
+  Future<void> setScrollSpeed(double val, {bool persist = true}) async {
     _scrollSpeed = val;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble('scrollSpeed', val);
     notifyListeners();
+    if (persist) {
+      final prefs = await _getPrefs();
+      await prefs.setDouble('scrollSpeed', val);
+    }
   }
 
   /// Start listening for UDP broadcasts from servers on the local network.
-  void startScanning() async {
+  Future<void> startScanning() async {
     if (_isScanning) return;
     _isScanning = true;
     _discoveredServers.clear();
@@ -116,34 +137,55 @@ class ConnectionService extends ChangeNotifier {
 
     try {
       // Bind to wildcard address, port 8769 for incoming broadcasts
-      _udpSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 8769);
+      final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 8769);
+      if (!_isScanning) {
+        socket.close();
+        return;
+      }
+      _udpSocket = socket;
       _udpSocket!.broadcastEnabled = true;
-      
+
       _udpSocket!.listen((RawSocketEvent event) {
         if (event == RawSocketEvent.read) {
-          final datagram = _udpSocket!.receive();
+          final datagram = _udpSocket?.receive();
           if (datagram != null) {
             try {
               final rawStr = utf8.decode(datagram.data);
               final payload = json.decode(rawStr) as Map<String, dynamic>;
-              
-              final name = payload['server_name'] as String? ?? 'Unknown Computer';
-              final ip = payload['ip'] as String? ?? datagram.address.address;
-              final port = payload['port'] as int? ?? 8765;
+
+              final name =
+                  payload['server_name'] as String? ?? 'Unknown Computer';
+              // Always bind to the actual UDP packet source IP to prevent discovery spoofing
+              final ip = datagram.address.address;
+              final rawPort = payload['port'];
+              final port =
+                  (rawPort is int && rawPort >= 1 && rawPort <= 65535)
+                      ? rawPort
+                      : 8765;
+              final requiresPin = payload['requires_pin'] as bool? ?? true;
 
               final server = DiscoveredServer(
                 name: name,
                 ip: ip,
                 port: port,
+                requiresPin: requiresPin,
                 lastSeen: DateTime.now(),
               );
 
               final index = _discoveredServers.indexOf(server);
               if (index != -1) {
-                // Update timestamp for existing server
-                _discoveredServers[index].lastSeen = DateTime.now();
+                final existing = _discoveredServers[index];
+                final metadataChanged = existing.name != name ||
+                    existing.port != port ||
+                    existing.requiresPin != requiresPin;
+                existing.name = name;
+                existing.port = port;
+                existing.requiresPin = requiresPin;
+                existing.lastSeen = DateTime.now();
+                if (metadataChanged) {
+                  notifyListeners();
+                }
               } else {
-                // Add new discovered server
                 _discoveredServers.add(server);
                 notifyListeners();
               }
@@ -155,46 +197,61 @@ class ConnectionService extends ChangeNotifier {
       });
     } catch (e) {
       debugPrint('Failed to bind UDP socket: $e');
+      stopScanning();
+      return;
     }
 
     // Clean up servers that haven't been seen for 6 seconds
+    _cleanupTimer?.cancel();
     _cleanupTimer = Timer.periodic(const Duration(seconds: 2), (timer) {
       final now = DateTime.now();
       final beforeCount = _discoveredServers.length;
-      _discoveredServers.removeWhere((s) => now.difference(s.lastSeen).inSeconds > 6);
+      _discoveredServers
+          .removeWhere((s) => now.difference(s.lastSeen).inSeconds > 6);
       if (_discoveredServers.length != beforeCount) {
         notifyListeners();
       }
     });
   }
 
-  /// Stop scanning for servers
+  /// Stop scanning for servers.
   void stopScanning() {
     _cleanupTimer?.cancel();
+    _cleanupTimer = null;
     _udpSocket?.close();
     _udpSocket = null;
-    _isScanning = false;
-    notifyListeners();
+    if (_isScanning) {
+      _isScanning = false;
+      notifyListeners();
+    }
   }
 
-  /// Connect to the desktop server via WebSockets
-  Future<bool> connect(String ip, int port, {String? serverName}) async {
+  /// Connect to the desktop server via WebSockets and verify optional pairing PIN.
+  Future<({bool success, String? errorMessage})> connect(
+    String ip,
+    int port, {
+    String? serverName,
+    String? pin,
+  }) async {
+    await disconnect(resumeScanning: false);
     stopScanning();
-    await disconnect();
 
     try {
-      // Connect to WebSocket with connection timeout of 4 seconds
       final wsUrl = Uri.parse('ws://$ip:$port');
-      _webSocket = await WebSocket.connect(wsUrl.toString()).timeout(const Duration(seconds: 4));
-      
-      _isConnected = true;
-      _connectedIp = ip;
-      _connectedName = serverName ?? 'Connected Computer';
-      notifyListeners();
+      final socket = await WebSocket.connect(wsUrl.toString())
+          .timeout(const Duration(seconds: 4));
+      _webSocket = socket;
 
-      // Listen for latency tests (pongs) or disconnections
-      _wsSubscription = _webSocket!.listen(
+      final authCompleter = Completer<bool>();
+
+      _wsSubscription = socket.listen(
         (message) {
+          if (message is String && message.startsWith('auth:')) {
+            if (!authCompleter.isCompleted) {
+              authCompleter.complete(message == 'auth:ok');
+            }
+            return;
+          }
           if (message is String && message.startsWith('p:')) {
             try {
               final sendTime = int.parse(message.substring(2));
@@ -205,16 +262,43 @@ class ConnectionService extends ChangeNotifier {
           }
         },
         onDone: () {
-          disconnect();
+          if (!authCompleter.isCompleted) {
+            authCompleter.complete(false);
+          }
+          unawaited(disconnect(resumeScanning: true));
         },
         onError: (err) {
           debugPrint('WebSocket error: $err');
-          disconnect();
+          if (!authCompleter.isCompleted) {
+            authCompleter.complete(false);
+          }
+          unawaited(disconnect(resumeScanning: true));
         },
         cancelOnError: true,
       );
 
+      socket.add('auth:${pin ?? ''}');
+
+      final authenticated = await authCompleter.future.timeout(
+        const Duration(seconds: 4),
+        onTimeout: () => false,
+      );
+
+      if (!authenticated) {
+        await disconnect(resumeScanning: true);
+        return (
+          success: false,
+          errorMessage: 'Invalid pairing PIN. Check server.py terminal.',
+        );
+      }
+
+      _isConnected = true;
+      _connectedIp = ip;
+      _connectedName = serverName ?? 'Connected Computer';
+      notifyListeners();
+
       // Start periodic latency tracker (ping) every 1.5 seconds
+      _pingTimer?.cancel();
       _pingTimer = Timer.periodic(const Duration(milliseconds: 1500), (timer) {
         if (_isConnected && _webSocket != null) {
           final now = DateTime.now().millisecondsSinceEpoch;
@@ -222,46 +306,61 @@ class ConnectionService extends ChangeNotifier {
         }
       });
 
-      return true;
+      return (success: true, errorMessage: null);
     } catch (e) {
       debugPrint('Connection failed: $e');
-      disconnect();
-      return false;
+      await disconnect(resumeScanning: true);
+      return (
+        success: false,
+        errorMessage: 'Could not connect. Ensure server is running.',
+      );
     }
   }
 
-  /// Disconnect from the desktop server
-  Future<void> disconnect() async {
-    if (!_isConnected && _webSocket == null) return;
+  /// Disconnect from the desktop server.
+  Future<void> disconnect({bool resumeScanning = true}) async {
+    final hadState = _isConnected ||
+        _webSocket != null ||
+        _wsSubscription != null ||
+        _pingTimer != null;
 
     _isConnected = false;
     _pingTimer?.cancel();
+    _pingTimer = null;
 
-    await _wsSubscription?.cancel();
+    final sub = _wsSubscription;
     _wsSubscription = null;
+    await sub?.cancel();
 
-    await _webSocket?.close();
+    final ws = _webSocket;
     _webSocket = null;
+    await ws?.close();
+
     _connectedIp = null;
     _connectedName = null;
     _ping = 0;
-    notifyListeners();
-    startScanning(); // resume scanning automatically
+
+    if (hadState) {
+      notifyListeners();
+    }
+    if (resumeScanning) {
+      unawaited(startScanning());
+    }
   }
 
-  /// Send a raw command packet to the server
+  /// Send a raw command packet to the server.
   void sendRaw(String data) {
-    if (_isConnected && _webSocket != null && _webSocket!.readyState == WebSocket.open) {
+    if (_isConnected &&
+        _webSocket != null &&
+        _webSocket!.readyState == WebSocket.open) {
       _webSocket!.add(data);
     }
   }
 
   /// Send relative cursor move event: m:dx:dy
   void sendMove(double dx, double dy) {
-    // Apply sensitivity scaling
     final scaledDx = dx * _sensitivity;
     final scaledDy = dy * _sensitivity;
-    // Format double to 2 decimal places to minimize payload size
     sendRaw('m:${scaledDx.toStringAsFixed(2)}:${scaledDy.toStringAsFixed(2)}');
   }
 
@@ -275,7 +374,8 @@ class ConnectionService extends ChangeNotifier {
     final direction = _naturalScroll ? 1.0 : -1.0;
     final scaledDx = dx * _scrollSpeed;
     final scaledDy = dy * _scrollSpeed;
-    sendRaw('s:${(scaledDx * -direction).toStringAsFixed(2)}:${(scaledDy * direction).toStringAsFixed(2)}');
+    sendRaw(
+        's:${(scaledDx * -direction).toStringAsFixed(2)}:${(scaledDy * direction).toStringAsFixed(2)}');
   }
 
   /// Send drag events: d:s (start) or d:e (end)
@@ -302,7 +402,11 @@ class ConnectionService extends ChangeNotifier {
   void dispose() {
     stopScanning();
     _pingTimer?.cancel();
+    _pingTimer = null;
+    _wsSubscription?.cancel();
+    _wsSubscription = null;
     _webSocket?.close();
+    _webSocket = null;
     super.dispose();
   }
 }

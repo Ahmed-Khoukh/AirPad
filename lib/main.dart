@@ -30,12 +30,10 @@ class AirPadApp extends StatelessWidget {
         brightness: Brightness.dark,
         primaryColor: Colors.cyan,
         scaffoldBackgroundColor: const Color(0xFF020617),
-        fontFamily: 'Inter',
         colorScheme: const ColorScheme.dark(
           primary: Colors.cyan,
           secondary: Colors.deepPurpleAccent,
           surface: Color(0xFF0F172A),
-          background: Color(0xFF020617),
         ),
         appBarTheme: const AppBarTheme(
           backgroundColor: Colors.transparent,

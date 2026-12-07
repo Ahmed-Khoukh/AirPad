@@ -1,4 +1,4 @@
-name: AirPad
+name: air_pad
 description: "A new Flutter project."
 publish_to: "none"
 version: 0.1.0+1
@@ -10,7 +10,6 @@ dependencies:
   flutter:
     sdk: flutter
   shared_preferences: ^2.5.5
-  web_socket_channel: ^3.0.3
 
 dev_dependencies:
   flutter_test:
