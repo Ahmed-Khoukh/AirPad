@@ -9,6 +9,7 @@ class DiscoveredServer {
   final String ip;
   int port;
   bool requiresPin;
+  String? certSha1;
   DateTime lastSeen;
 
   DiscoveredServer({
@@ -16,6 +17,7 @@ class DiscoveredServer {
     required this.ip,
     required this.port,
     this.requiresPin = true,
+    this.certSha1,
     required this.lastSeen,
   });
 
@@ -46,8 +48,10 @@ class ConnectionService extends ChangeNotifier {
 
   SharedPreferences? _prefs;
   RawDatagramSocket? _udpSocket;
+  HttpClient? _httpClient;
   WebSocket? _webSocket;
   StreamSubscription? _wsSubscription;
+  Future<void>? _disconnectFuture;
 
   final List<DiscoveredServer> _discoveredServers = [];
   List<DiscoveredServer> get discoveredServers =>
@@ -87,6 +91,16 @@ class ConnectionService extends ChangeNotifier {
     return _prefs ??= await SharedPreferences.getInstance();
   }
 
+  Future<void> _savePref(String key, Object value) async {
+    final prefs = await _getPrefs();
+    switch (value) {
+      case final double d:
+        await prefs.setDouble(key, d);
+      case final bool b:
+        await prefs.setBool(key, b);
+    }
+  }
+
   Future<void> initSettings() async {
     final prefs = await _getPrefs();
     _sensitivity = prefs.getDouble('sensitivity') ?? 1.0;
@@ -99,33 +113,25 @@ class ConnectionService extends ChangeNotifier {
   Future<void> setSensitivity(double val, {bool persist = true}) async {
     _sensitivity = val;
     notifyListeners();
-    if (persist) {
-      final prefs = await _getPrefs();
-      await prefs.setDouble('sensitivity', val);
-    }
-  }
-
-  Future<void> setHapticsEnabled(bool val) async {
-    _hapticsEnabled = val;
-    notifyListeners();
-    final prefs = await _getPrefs();
-    await prefs.setBool('hapticsEnabled', val);
-  }
-
-  Future<void> setNaturalScroll(bool val) async {
-    _naturalScroll = val;
-    notifyListeners();
-    final prefs = await _getPrefs();
-    await prefs.setBool('naturalScroll', val);
+    if (persist) await _savePref('sensitivity', val);
   }
 
   Future<void> setScrollSpeed(double val, {bool persist = true}) async {
     _scrollSpeed = val;
     notifyListeners();
-    if (persist) {
-      final prefs = await _getPrefs();
-      await prefs.setDouble('scrollSpeed', val);
-    }
+    if (persist) await _savePref('scrollSpeed', val);
+  }
+
+  Future<void> setHapticsEnabled(bool val) async {
+    _hapticsEnabled = val;
+    notifyListeners();
+    await _savePref('hapticsEnabled', val);
+  }
+
+  Future<void> setNaturalScroll(bool val) async {
+    _naturalScroll = val;
+    notifyListeners();
+    await _savePref('naturalScroll', val);
   }
 
   /// Start listening for UDP broadcasts from servers on the local network.
@@ -136,7 +142,6 @@ class ConnectionService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // Bind to wildcard address, port 8769 for incoming broadcasts
       final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 8769);
       if (!_isScanning) {
         socket.close();
@@ -155,7 +160,6 @@ class ConnectionService extends ChangeNotifier {
 
               final name =
                   payload['server_name'] as String? ?? 'Unknown Computer';
-              // Always bind to the actual UDP packet source IP to prevent discovery spoofing
               final ip = datagram.address.address;
               final rawPort = payload['port'];
               final port =
@@ -163,12 +167,14 @@ class ConnectionService extends ChangeNotifier {
                       ? rawPort
                       : 8765;
               final requiresPin = payload['requires_pin'] as bool? ?? true;
+              final certSha1 = payload['cert_sha1'] as String?;
 
               final server = DiscoveredServer(
                 name: name,
                 ip: ip,
                 port: port,
                 requiresPin: requiresPin,
+                certSha1: certSha1,
                 lastSeen: DateTime.now(),
               );
 
@@ -177,10 +183,12 @@ class ConnectionService extends ChangeNotifier {
                 final existing = _discoveredServers[index];
                 final metadataChanged = existing.name != name ||
                     existing.port != port ||
-                    existing.requiresPin != requiresPin;
+                    existing.requiresPin != requiresPin ||
+                    existing.certSha1 != certSha1;
                 existing.name = name;
                 existing.port = port;
                 existing.requiresPin = requiresPin;
+                existing.certSha1 = certSha1;
                 existing.lastSeen = DateTime.now();
                 if (metadataChanged) {
                   notifyListeners();
@@ -226,20 +234,41 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
-  /// Connect to the desktop server via WebSockets and verify optional pairing PIN.
+  HttpClient _buildPinnedHttpClient(String? expectedSha1) {
+    final normalizedExpected = expectedSha1?.trim().toLowerCase();
+    return HttpClient()
+      ..badCertificateCallback = (X509Certificate cert, String host, int port) {
+        if (normalizedExpected == null || normalizedExpected.isEmpty) {
+          // shortcut: manual connect without discovery accepts self-signed LAN cert, upgrade with QR fingerprint pinning
+          return true;
+        }
+        final actualSha1 = cert.sha1
+            .map((b) => b.toRadixString(16).padLeft(2, '0'))
+            .join();
+        return actualSha1 == normalizedExpected;
+      };
+  }
+
+  /// Connect to the desktop server via encrypted WebSockets (wss://) and verify pairing PIN.
   Future<({bool success, String? errorMessage})> connect(
     String ip,
     int port, {
     String? serverName,
     String? pin,
+    String? certSha1,
   }) async {
     await disconnect(resumeScanning: false);
     stopScanning();
 
     try {
-      final wsUrl = Uri.parse('ws://$ip:$port');
-      final socket = await WebSocket.connect(wsUrl.toString())
-          .timeout(const Duration(seconds: 4));
+      final client = _buildPinnedHttpClient(certSha1);
+      _httpClient = client;
+
+      final wsUrl = Uri.parse('wss://$ip:$port');
+      final socket = await WebSocket.connect(
+        wsUrl.toString(),
+        customClient: client,
+      ).timeout(const Duration(seconds: 4));
       _webSocket = socket;
 
       final authCompleter = Completer<bool>();
@@ -297,7 +326,6 @@ class ConnectionService extends ChangeNotifier {
       _connectedName = serverName ?? 'Connected Computer';
       notifyListeners();
 
-      // Start periodic latency tracker (ping) every 1.5 seconds
       _pingTimer?.cancel();
       _pingTimer = Timer.periodic(const Duration(milliseconds: 1500), (timer) {
         if (_isConnected && _webSocket != null) {
@@ -317,12 +345,34 @@ class ConnectionService extends ChangeNotifier {
     }
   }
 
-  /// Disconnect from the desktop server.
+  /// Disconnect from the desktop server (serialized so concurrent callbacks cannot race).
   Future<void> disconnect({bool resumeScanning = true}) async {
+    final existing = _disconnectFuture;
+    if (existing != null) {
+      await existing;
+      if (resumeScanning && !_isConnected) {
+        unawaited(startScanning());
+      }
+      return;
+    }
+
+    final future = _performDisconnect(resumeScanning: resumeScanning);
+    _disconnectFuture = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_disconnectFuture, future)) {
+        _disconnectFuture = null;
+      }
+    }
+  }
+
+  Future<void> _performDisconnect({required bool resumeScanning}) async {
     final hadState = _isConnected ||
         _webSocket != null ||
         _wsSubscription != null ||
-        _pingTimer != null;
+        _pingTimer != null ||
+        _httpClient != null;
 
     _isConnected = false;
     _pingTimer?.cancel();
@@ -330,11 +380,10 @@ class ConnectionService extends ChangeNotifier {
 
     final sub = _wsSubscription;
     _wsSubscription = null;
-    await sub?.cancel();
-
     final ws = _webSocket;
     _webSocket = null;
-    await ws?.close();
+    final client = _httpClient;
+    _httpClient = null;
 
     _connectedIp = null;
     _connectedName = null;
@@ -343,6 +392,11 @@ class ConnectionService extends ChangeNotifier {
     if (hadState) {
       notifyListeners();
     }
+
+    await sub?.cancel();
+    await ws?.close();
+    client?.close(force: true);
+
     if (resumeScanning) {
       unawaited(startScanning());
     }
@@ -407,6 +461,8 @@ class ConnectionService extends ChangeNotifier {
     _wsSubscription = null;
     _webSocket?.close();
     _webSocket = null;
+    _httpClient?.close(force: true);
+    _httpClient = null;
     super.dispose();
   }
 }

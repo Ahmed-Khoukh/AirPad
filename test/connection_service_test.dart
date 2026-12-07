@@ -3,6 +3,8 @@ import 'package:air_pad/services/connection_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+class _RealHttpOverrides extends HttpOverrides {}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -75,20 +77,24 @@ void main() {
       final closedPort = tempServer.port;
       await tempServer.close();
 
-      final service = ConnectionService.forTesting();
-      final result = await service.connect(
-        '127.0.0.1',
-        closedPort,
-        serverName: 'Local Test',
-        pin: '000000',
-      );
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final service = ConnectionService.forTesting();
+        try {
+          final result = await service.connect(
+            '127.0.0.1',
+            closedPort,
+            serverName: 'Local Test',
+            pin: '000000',
+          );
 
-      expect(result.success, isFalse);
-      expect(result.errorMessage, isNotNull);
-      expect(service.isConnected, isFalse);
-      expect(service.connectedIp, isNull);
-
-      service.dispose();
+          expect(result.success, isFalse);
+          expect(result.errorMessage, isNotNull);
+          expect(service.isConnected, isFalse);
+          expect(service.connectedIp, isNull);
+        } finally {
+          service.dispose();
+        }
+      }, _RealHttpOverrides());
     });
   });
 }

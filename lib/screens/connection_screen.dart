@@ -2,6 +2,8 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/connection_service.dart';
+import '../widgets/ambient_glow_backdrop.dart';
+import '../widgets/connection_dialogs.dart';
 import 'touchpad_screen.dart';
 
 class ConnectionScreen extends StatefulWidget {
@@ -47,7 +49,10 @@ class _ConnectionScreenState extends State<ConnectionScreen>
     int port,
     String name, {
     String? pin,
+    String? certSha1,
   }) async {
+    if (_isConnecting) return;
+
     setState(() {
       _isConnecting = true;
     });
@@ -61,6 +66,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
       port,
       serverName: name,
       pin: pin,
+      certSha1: certSha1,
     );
 
     if (!mounted) return;
@@ -102,538 +108,28 @@ class _ConnectionScreenState extends State<ConnectionScreen>
   }
 
   void _onServerTapped(DiscoveredServer server) {
+    if (_isConnecting) return;
     if (!server.requiresPin) {
-      _handleConnect(server.ip, server.port, server.name);
+      _handleConnect(
+        server.ip,
+        server.port,
+        server.name,
+        certSha1: server.certSha1,
+      );
       return;
     }
 
-    String? errorText;
-    showDialog(
-      context: context,
-      builder: (dialogContext) {
-        return StatefulBuilder(
-          builder: (dialogContext, setDialogState) {
-            return Dialog(
-              backgroundColor: Colors.transparent,
-              insetPadding: const EdgeInsets.symmetric(horizontal: 20),
-              child: Container(
-                padding: const EdgeInsets.all(24),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0F172A).withValues(alpha: 0.95),
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(
-                    color: Colors.cyan.withValues(alpha: 0.3),
-                    width: 1.5,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.cyan.withValues(alpha: 0.1),
-                      blurRadius: 20,
-                      spreadRadius: 5,
-                    )
-                  ],
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.lock_outline, color: Colors.cyan),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            'Pair with ${server.name}',
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'Enter the 6-digit PIN printed in the server.py terminal.',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.65),
-                        fontSize: 13,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: _pinController,
-                      autofocus: true,
-                      keyboardType: TextInputType.number,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        letterSpacing: 3,
-                        fontWeight: FontWeight.bold,
-                      ),
-                      decoration: InputDecoration(
-                        labelText: 'Pairing PIN',
-                        labelStyle: TextStyle(
-                          color: Colors.cyan.withValues(alpha: 0.7),
-                        ),
-                        errorText: errorText,
-                        enabledBorder: OutlineInputBorder(
-                          borderSide: const BorderSide(color: Colors.white24),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderSide: const BorderSide(color: Colors.cyan),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        errorBorder: OutlineInputBorder(
-                          borderSide: const BorderSide(color: Colors.redAccent),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        focusedErrorBorder: OutlineInputBorder(
-                          borderSide: const BorderSide(color: Colors.redAccent),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        hintText: '123456',
-                        hintStyle: const TextStyle(color: Colors.white30),
-                        prefixIcon: const Icon(Icons.pin, color: Colors.cyan),
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(dialogContext),
-                          child: const Text(
-                            'Cancel',
-                            style: TextStyle(color: Colors.white54),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        ElevatedButton(
-                          onPressed: () {
-                            final pin = _pinController.text.trim();
-                            if (pin.isEmpty) {
-                              setDialogState(() {
-                                errorText = 'Enter the server PIN';
-                              });
-                              return;
-                            }
-                            Navigator.pop(dialogContext);
-                            _handleConnect(
-                              server.ip,
-                              server.port,
-                              server.name,
-                              pin: pin,
-                            );
-                          },
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.cyan,
-                            foregroundColor: Colors.black,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 20,
-                              vertical: 12,
-                            ),
-                          ),
-                          child: const Text(
-                            'Connect',
-                            style: TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  void _showManualConnectDialog() {
-    String? errorText;
-    showDialog(
-      context: context,
-      builder: (dialogContext) {
-        return StatefulBuilder(
-          builder: (dialogContext, setDialogState) {
-            return Dialog(
-              backgroundColor: Colors.transparent,
-              insetPadding: const EdgeInsets.symmetric(horizontal: 20),
-              child: SingleChildScrollView(
-                child: Container(
-                  padding: const EdgeInsets.all(24),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0F172A).withValues(alpha: 0.95),
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(
-                      color: Colors.cyan.withValues(alpha: 0.3),
-                      width: 1.5,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.cyan.withValues(alpha: 0.1),
-                        blurRadius: 20,
-                        spreadRadius: 5,
-                      )
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      const Row(
-                        children: [
-                          Icon(Icons.settings_ethernet, color: Colors.cyan),
-                          SizedBox(width: 10),
-                          Text(
-                            'Manual Connect',
-                            style: TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 20),
-                      TextField(
-                        controller: _ipController,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        style: const TextStyle(color: Colors.white),
-                        decoration: InputDecoration(
-                          labelText: 'IP Address',
-                          labelStyle: TextStyle(
-                            color: Colors.cyan.withValues(alpha: 0.7),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderSide: const BorderSide(color: Colors.white24),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderSide: const BorderSide(color: Colors.cyan),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          hintText: 'e.g. 192.168.1.15',
-                          hintStyle: const TextStyle(color: Colors.white30),
-                          prefixIcon:
-                              const Icon(Icons.laptop, color: Colors.cyan),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      TextField(
-                        controller: _portController,
-                        keyboardType: TextInputType.number,
-                        style: const TextStyle(color: Colors.white),
-                        decoration: InputDecoration(
-                          labelText: 'Port',
-                          labelStyle: TextStyle(
-                            color: Colors.cyan.withValues(alpha: 0.7),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderSide: const BorderSide(color: Colors.white24),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderSide: const BorderSide(color: Colors.cyan),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          prefixIcon:
-                              const Icon(Icons.power, color: Colors.cyan),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      TextField(
-                        controller: _pinController,
-                        keyboardType: TextInputType.number,
-                        style: const TextStyle(color: Colors.white),
-                        decoration: InputDecoration(
-                          labelText: 'Pairing PIN (if enabled)',
-                          labelStyle: TextStyle(
-                            color: Colors.cyan.withValues(alpha: 0.7),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderSide: const BorderSide(color: Colors.white24),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderSide: const BorderSide(color: Colors.cyan),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          hintText: 'e.g. 123456',
-                          hintStyle: const TextStyle(color: Colors.white30),
-                          prefixIcon: const Icon(Icons.pin, color: Colors.cyan),
-                        ),
-                      ),
-                      if (errorText != null) ...[
-                        const SizedBox(height: 12),
-                        Text(
-                          errorText!,
-                          style: const TextStyle(
-                            color: Colors.redAccent,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 24),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(dialogContext),
-                            child: const Text(
-                              'Cancel',
-                              style: TextStyle(color: Colors.white54),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          ElevatedButton(
-                            onPressed: () {
-                              final ip = _ipController.text.trim();
-                              final port =
-                                  int.tryParse(_portController.text.trim());
-                              final pin = _pinController.text.trim();
-                              if (ip.isEmpty) {
-                                setDialogState(() {
-                                  errorText = 'Please enter a valid IP address.';
-                                });
-                                return;
-                              }
-                              if (port == null || port < 1 || port > 65535) {
-                                setDialogState(() {
-                                  errorText =
-                                      'Port must be a number between 1 and 65535.';
-                                });
-                                return;
-                              }
-                              Navigator.pop(dialogContext);
-                              _handleConnect(
-                                ip,
-                                port,
-                                'Manual Device',
-                                pin: pin,
-                              );
-                            },
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.cyan,
-                              foregroundColor: Colors.black,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 20,
-                                vertical: 12,
-                              ),
-                            ),
-                            child: const Text(
-                              'Connect',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  void _showSettingsDrawer() {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (context) {
-        return ListenableBuilder(
-          listenable: _connectionService,
-          builder: (context, _) {
-            return Container(
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.of(context).size.height * 0.9,
-              ),
-              padding: const EdgeInsets.all(24),
-              decoration: BoxDecoration(
-                color: const Color(0xFF0F172A),
-                borderRadius:
-                    const BorderRadius.vertical(top: Radius.circular(30)),
-                border: Border.all(
-                  color: Colors.cyan.withValues(alpha: 0.2),
-                  width: 1.5,
-                ),
-              ),
-              child: SingleChildScrollView(
-                physics: const BouncingScrollPhysics(),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Center(
-                      child: Container(
-                        width: 50,
-                        height: 5,
-                        decoration: BoxDecoration(
-                          color: Colors.white24,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    const Row(
-                      children: [
-                        Icon(Icons.tune, color: Colors.cyan),
-                        SizedBox(width: 10),
-                        Text(
-                          'Touchpad Settings',
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 24),
-                    const Text(
-                      'Sensitivity',
-                      style: TextStyle(color: Colors.white70, fontSize: 16),
-                    ),
-                    Row(
-                      children: [
-                        const Icon(
-                          Icons.slow_motion_video,
-                          color: Colors.white54,
-                          size: 18,
-                        ),
-                        Expanded(
-                          child: Slider(
-                            value: _connectionService.sensitivity,
-                            min: 0.2,
-                            max: 3.0,
-                            activeColor: Colors.cyan,
-                            inactiveColor: Colors.white12,
-                            onChanged: (val) {
-                              _connectionService.setSensitivity(
-                                val,
-                                persist: false,
-                              );
-                            },
-                            onChangeEnd: (val) {
-                              _connectionService.setSensitivity(
-                                val,
-                                persist: true,
-                              );
-                            },
-                          ),
-                        ),
-                        Text(
-                          _connectionService.sensitivity.toStringAsFixed(1),
-                          style: const TextStyle(
-                            color: Colors.cyan,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Scroll Speed',
-                      style: TextStyle(color: Colors.white70, fontSize: 16),
-                    ),
-                    Row(
-                      children: [
-                        const Icon(
-                          Icons.swap_vert,
-                          color: Colors.white54,
-                          size: 18,
-                        ),
-                        Expanded(
-                          child: Slider(
-                            value: _connectionService.scrollSpeed,
-                            min: 0.2,
-                            max: 3.0,
-                            activeColor: Colors.cyan,
-                            inactiveColor: Colors.white12,
-                            onChanged: (val) {
-                              _connectionService.setScrollSpeed(
-                                val,
-                                persist: false,
-                              );
-                            },
-                            onChangeEnd: (val) {
-                              _connectionService.setScrollSpeed(
-                                val,
-                                persist: true,
-                              );
-                            },
-                          ),
-                        ),
-                        Text(
-                          _connectionService.scrollSpeed.toStringAsFixed(1),
-                          style: const TextStyle(
-                            color: Colors.cyan,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const Divider(color: Colors.white12, height: 24),
-                    SwitchListTile(
-                      title: const Text(
-                        'Haptic Feedback',
-                        style: TextStyle(color: Colors.white70),
-                      ),
-                      subtitle: const Text(
-                        'Vibrate on taps and gestures',
-                        style: TextStyle(color: Colors.white38, fontSize: 12),
-                      ),
-                      value: _connectionService.hapticsEnabled,
-                      activeThumbColor: Colors.cyan,
-                      activeTrackColor: Colors.cyan.withValues(alpha: 0.3),
-                      contentPadding: EdgeInsets.zero,
-                      onChanged: (val) {
-                        _connectionService.setHapticsEnabled(val);
-                        if (val) HapticFeedback.lightImpact();
-                      },
-                    ),
-                    const Divider(color: Colors.white12, height: 24),
-                    SwitchListTile(
-                      title: const Text(
-                        'Natural Scrolling',
-                        style: TextStyle(color: Colors.white70),
-                      ),
-                      subtitle: const Text(
-                        'Scroll direction matches finger movement',
-                        style: TextStyle(color: Colors.white38, fontSize: 12),
-                      ),
-                      value: _connectionService.naturalScroll,
-                      activeThumbColor: Colors.cyan,
-                      activeTrackColor: Colors.cyan.withValues(alpha: 0.3),
-                      contentPadding: EdgeInsets.zero,
-                      onChanged: (val) {
-                        _connectionService.setNaturalScroll(val);
-                      },
-                    ),
-                    const SizedBox(height: 20),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
+    showPinPromptDialog(
+      context,
+      server: server,
+      pinController: _pinController,
+      onSubmit: (pin) => _handleConnect(
+        server.ip,
+        server.port,
+        server.name,
+        pin: pin,
+        certSha1: server.certSha1,
+      ),
     );
   }
 
@@ -668,12 +164,25 @@ class _ConnectionScreenState extends State<ConnectionScreen>
           children: [
             IconButton(
               icon: const Icon(Icons.tune, color: Colors.white70),
-              onPressed: _showSettingsDrawer,
+              onPressed: () => showSettingsDrawer(context, _connectionService),
             ),
             const SizedBox(width: 8),
             IconButton(
               icon: const Icon(Icons.settings_ethernet, color: Colors.white70),
-              onPressed: _showManualConnectDialog,
+              onPressed: _isConnecting
+                  ? null
+                  : () => showManualConnectDialog(
+                        context,
+                        ipController: _ipController,
+                        portController: _portController,
+                        pinController: _pinController,
+                        onSubmit: (ip, port, pin) => _handleConnect(
+                          ip,
+                          port,
+                          'Manual Device',
+                          pin: pin,
+                        ),
+                      ),
             ),
           ],
         ),
@@ -858,40 +367,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
       backgroundColor: const Color(0xFF020617),
       body: Stack(
         children: [
-          Positioned(
-            top: -100,
-            right: -100,
-            child: Container(
-              width: 300,
-              height: 300,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.cyan.withValues(alpha: 0.12),
-                    blurRadius: 100,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          Positioned(
-            bottom: -150,
-            left: -100,
-            child: Container(
-              width: 350,
-              height: 350,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.deepPurple.withValues(alpha: 0.15),
-                    blurRadius: 120,
-                  ),
-                ],
-              ),
-            ),
-          ),
+          const AmbientGlowBackdrop(),
           SafeArea(
             child: Padding(
               padding:
@@ -912,9 +388,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
                             children: [
                               _buildHeader(isLandscape),
                               const SizedBox(height: 10),
-                              Expanded(
-                                child: _buildRadarSection(isLandscape),
-                              ),
+                              Expanded(child: _buildRadarSection(isLandscape)),
                             ],
                           ),
                         ),
@@ -942,35 +416,32 @@ class _ConnectionScreenState extends State<ConnectionScreen>
                         ),
                       ],
                     );
-                  } else {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _buildHeader(isLandscape),
-                        const SizedBox(height: 20),
-                        Expanded(
-                          flex: 4,
-                          child: _buildRadarSection(isLandscape),
-                        ),
-                        const SizedBox(height: 20),
-                        const Text(
-                          'AVAILABLE COMPUTERS',
-                          style: TextStyle(
-                            color: Colors.white38,
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 1.5,
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Expanded(
-                          flex: 5,
-                          child: _buildDeviceListSection(isLandscape),
-                        ),
-                        const SizedBox(height: 10),
-                      ],
-                    );
                   }
+
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildHeader(isLandscape),
+                      const SizedBox(height: 20),
+                      Expanded(flex: 4, child: _buildRadarSection(isLandscape)),
+                      const SizedBox(height: 20),
+                      const Text(
+                        'AVAILABLE COMPUTERS',
+                        style: TextStyle(
+                          color: Colors.white38,
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 1.5,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Expanded(
+                        flex: 5,
+                        child: _buildDeviceListSection(isLandscape),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                  );
                 },
               ),
             ),

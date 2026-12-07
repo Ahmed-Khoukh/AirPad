@@ -1,4 +1,4 @@
-package com.example.mobile_touchpad
+package com.airpad.app
 
 import io.flutter.embedding.android.FlutterActivity
 
