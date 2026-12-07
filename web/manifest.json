@@ -1,6 +1,6 @@
 {
-    "name": "mobile_touchpad",
-    "short_name": "mobile_touchpad",
+    "name": "AirPad",
+    "short_name": "AirPad",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
